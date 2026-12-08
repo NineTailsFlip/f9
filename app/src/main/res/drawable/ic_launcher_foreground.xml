@@ -1,0 +1,18 @@
+<!-- A camera body with a lens, drawn in the same white stroke as G9's picture frame. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="4"
+        android:strokeLineJoin="round"
+        android:pathData="M34,40 L44,40 L48,34 L60,34 L64,40 L74,40 Q78,40 78,44 L78,70 Q78,74 74,74 L34,74 Q30,74 30,70 L30,44 Q30,40 34,40 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="4"
+        android:pathData="M54,57 m-9,0 a9,9 0 1,0 18,0 a9,9 0 1,0 -18,0" />
+</vector>
