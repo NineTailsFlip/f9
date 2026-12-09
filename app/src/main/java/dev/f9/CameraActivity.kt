@@ -71,6 +71,7 @@ class CameraActivity : NineActivity(), Shooter.Listener {
     private lateinit var menuSheet: MenuSheet
     private lateinit var permissionScreen: PermissionScreen
     private lateinit var orientationListener: OrientationEventListener
+    private lateinit var shake: ShakeMeter
     private val sound = MediaActionSound()
 
     private var cameras: List<CameraInfo> = emptyList()
@@ -84,6 +85,8 @@ class CameraActivity : NineActivity(), Shooter.Listener {
     private var exposure = 0
     private var countdown = 0
     private var busy = false
+    /** Counts the shots, so a late callback of an older one is told apart. */
+    private var shots = 0
     private var lastPhoto: Uri? = null
     private var askedOnce = false
 
@@ -120,7 +123,8 @@ class CameraActivity : NineActivity(), Shooter.Listener {
         if (secure) setShowWhenLocked(true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        shooter = Shooter(getSystemService(CameraManager::class.java), this)
+        shooter = Shooter(getSystemService(CameraManager::class.java), cacheDir, this)
+        shake = ShakeMeter(this, main)
         sound.load(MediaActionSound.SHUTTER_CLICK)
         buildViews()
 
@@ -213,6 +217,7 @@ class CameraActivity : NineActivity(), Shooter.Listener {
         super.onResume()
         resumed = true
         orientationListener.enable()
+        shake.start()
         // Settings may have changed the grid.
         grid.visibility = if (Prefs.grid(this)) View.VISIBLE else View.GONE
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -231,6 +236,7 @@ class CameraActivity : NineActivity(), Shooter.Listener {
         super.onPause()
         resumed = false
         orientationListener.disable()
+        shake.stop()
         cancelCountdown()
         starKey.reset()
         closeCamera()
@@ -294,6 +300,7 @@ class CameraActivity : NineActivity(), Shooter.Listener {
         if (!ready) return
         ready = false
         busy = false
+        shake.cancelWait()
         shooter.close()
     }
 
@@ -305,6 +312,16 @@ class CameraActivity : NineActivity(), Shooter.Listener {
     override fun onShutter() {
         if (Prefs.shutterSound(this)) sound.play(MediaActionSound.SHUTTER_CLICK)
         runOnUiThread { flashScreen() }
+    }
+
+    override fun onCaptured(frames: Int, stacking: Boolean) = runOnUiThread {
+        // The camera is free again; the photo is being made from the frames.
+        hintBar.setText(if (stacking) "stacking $frames frames…" else "developing…")
+    }
+
+    override fun onPhotoFailed(message: String) = runOnUiThread {
+        busy = false
+        note(message)
     }
 
     override fun onPhoto(jpeg: ByteArray, width: Int, height: Int) {
@@ -355,13 +372,24 @@ class CameraActivity : NineActivity(), Shooter.Listener {
         }
     }
 
+    /** Shoots at the first calm moment after the key (the press itself shakes the phone), with
+     *  exposures no longer than that calm allows. */
     private fun shoot() {
-        val cam = camera ?: return
-        if (!ready || busy) return
+        if (camera == null || !ready || busy) return
         busy = true
-        shooter.takePhoto(CameraMath.jpegOrientation(cam.sensorOrientation, deviceOrientation, cam.front), Prefs.quality(this))
+        val shot = ++shots
+        hintBar.setText("hold still…")
+        shake.whenSteady { level ->
+            val cam = camera
+            if (shot != shots || !ready || cam == null) return@whenSteady
+            shooter.takePhoto(
+                CameraMath.jpegOrientation(cam.sensorOrientation, deviceOrientation, cam.front),
+                Prefs.quality(this),
+                SteadyRules.exposureLimitNs(level),
+            )
+        }
         // Never stuck: a photo that doesn't come back frees the shutter again.
-        main.postDelayed({ busy = false }, 5000)
+        main.postDelayed({ if (shot == shots && busy) { busy = false; updateHint() } }, 15_000)
     }
 
     private fun cancelCountdown(): Boolean {

@@ -37,6 +37,11 @@ private val f9App = NineApp(
                 key takes the photo. It goes to DCIM/Camera, where the gallery and every app find
                 it, and "0" opens it.
 
+                Everything else is automatic. F9 waits for the first steady moment after the key,
+                keeps each frame short enough for how much the hand shakes, and takes a short
+                burst. It keeps the sharpest frame or, in dim light, stacks the frames into one
+                with less noise.
+
                 Up and Down zoom, Left and Right make the picture lighter or darker. The camera
                 focuses by itself; "5" makes it focus on the middle. "1" sets the flash, "2" the
                 self-timer, "3" switches between the back and front cameras, "#" shows a grid.

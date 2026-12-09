@@ -20,8 +20,8 @@ android {
         applicationId = "io.github.ninetailsflip.f9"
         minSdk = 34
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     if (hasKeystore) {
@@ -45,6 +45,10 @@ android {
             signingConfig = if (hasKeystore) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
             vcsInfo { include = false }
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {

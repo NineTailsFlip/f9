@@ -2,6 +2,7 @@ package dev.f9
 
 import android.annotation.SuppressLint
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
@@ -21,7 +22,9 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import java.io.File
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 
 private const val TAG = "F9"
 
@@ -38,17 +41,30 @@ data class CameraInfo(
     val hasAutofocus: Boolean,
     val exposureRange: IntRange,
     val evPerStep: Float,
+    val isoRange: IntRange,
+    val manualSensor: Boolean,
+    val faceDetect: Boolean,
+    val focalLength: Float?,
+    val aperture: Float?,
 )
 
-/** One camera of the phone, driven through Camera2: a preview on a SurfaceTexture, continuous
- *  autofocus, and full-size JPEGs.
+/** One camera of the phone, driven through Camera2: a preview on a SurfaceTexture with continuous
+ *  autofocus, and photos made from bursts of full-size YUV frames.
  *
- *  Everything Camera2 does happens on the "camera" thread; the callbacks to the screen ([listener])
- *  are posted from there too, so the screen hands them to its main thread itself. A photo is taken
- *  without waiting for a fresh metering when the flash isn't going to fire: preview's continuous
- *  autofocus and exposure are already settled, and the HAL may hand back a frame it already has
- *  (ENABLE_ZSL). With the flash, it runs Android's precapture sequence first. */
-class Shooter(private val manager: CameraManager, private val listener: Listener) {
+ *  A photo is a short burst with focus, white balance and exposure held still: the exposure is
+ *  the auto-exposure's, made shorter (and the ISO higher) when it is longer than the hand allows
+ *  ([takePhoto]'s limit). [Stack] then keeps the sharpest frame or, in dim light, stacks the
+ *  frames into it to take the noise of the higher ISO back out. With the flash, it runs Android's
+ *  precapture sequence first and takes one frame.
+ *
+ *  Everything Camera2 does happens on the "camera" thread; the stacking and the JPEG on the
+ *  "develop" thread. The callbacks to the screen ([listener]) come from those threads, so the
+ *  screen hands them to its main thread itself. */
+class Shooter(
+    private val manager: CameraManager,
+    private val scratch: File,
+    private val listener: Listener,
+) {
 
     interface Listener {
         /** The camera is open and the preview runs. */
@@ -57,36 +73,75 @@ class Shooter(private val manager: CameraManager, private val listener: Listener
         /** The shutter fired: the moment to play the sound. */
         fun onShutter()
 
+        /** The burst is in; the photo is being made from [frames] frames. */
+        fun onCaptured(frames: Int, stacking: Boolean)
+
         /** The JPEG of a photo, [width] × [height] as the sensor saw it. */
         fun onPhoto(jpeg: ByteArray, width: Int, height: Int)
+
+        /** This photo failed, the camera still runs; [message] fits the screen. */
+        fun onPhotoFailed(message: String)
 
         /** The camera failed or was taken away; [message] fits the screen. */
         fun onError(message: String)
     }
 
+    init {
+        Stack.trace = { Log.d(TAG, it) }
+    }
+
     private val thread = HandlerThread("camera").apply { start() }
     private val handler = Handler(thread.looper)
     private val executor = Executor { handler.post(it) }
+    private val develop = Executors.newSingleThreadExecutor { Thread(it, "develop") }
+    private val pool = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors().coerceIn(2, 8))
 
     private var info: CameraInfo? = null
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
-    private var jpegReader: ImageReader? = null
+    private var frameReader: ImageReader? = null
     private var previewSurface: Surface? = null
 
     // The settings the preview runs with; every photo uses the same. Camera thread only.
     private var zoom = 1f
     private var exposure = 0
     private var flash = Flash.OFF
+    private var faceRegion: Rect? = null
+    private var faceSeenAt = 0L
 
     /** Bumped by every open and close, so a camera Android opens after the screen already let
      *  it go (onOpened arrives later than close) is closed at once instead of left running. */
     private var generation = 0
+    private var warmed = false
 
-    private var jpegOrientation = 0
-    private var jpegQuality = 95
-    private var waitingForPrecapture = false
-    private var precaptureStartedAt = 0L
+    // What the preview's auto-exposure and autofocus last settled on. Camera thread only.
+    private var aeExposureNs: Long? = null
+    private var aeIso: Int? = null
+    private var afState: Int? = null
+    private var focusDistance: Float? = null
+    private var flickerPeriodNs = 10_000_000L
+
+    // A photo waiting for the flash's metering or for the focus to settle.
+    private var waiting: Waiting? = null
+
+    private class Waiting(val since: Long, val flash: Boolean, val start: () -> Unit)
+
+    // The burst coming in. Camera thread only.
+    private var burst: Burst? = null
+
+    private class Burst(
+        val generation: Int,
+        val plan: ShotPlan,
+        val orientation: Int,
+        val quality: Int,
+        val flash: Boolean,
+        val startedAt: Long,
+    ) {
+        val frames = ArrayList<Frame>()
+        var shutterPlayed = false
+        var exposureNs: Long? = null
+        var iso: Int? = null
+    }
 
     /** All the cameras on the phone, back ones first. */
     fun cameras(): List<CameraInfo> = manager.cameraIdList.mapNotNull { id ->
@@ -98,25 +153,33 @@ class Shooter(private val manager: CameraManager, private val listener: Listener
         val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
         // A camera that can shoot bursts lists its sizes slower than 20 frames a second apart, as
         // "high resolution": the thor2's back camera keeps its full 3264 × 2448 there.
-        val jpegSizes = listOfNotNull(map.getOutputSizes(ImageFormat.JPEG), map.getHighResolutionOutputSizes(ImageFormat.JPEG))
+        val yuvSizes = listOfNotNull(map.getOutputSizes(ImageFormat.YUV_420_888), map.getHighResolutionOutputSizes(ImageFormat.YUV_420_888))
             .flatMap { it.toList() }
             .map { PixelSize(it.width, it.height) }
         val previewSizes = map.getOutputSizes(SurfaceTexture::class.java).map { PixelSize(it.width, it.height) }
         val afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
         val range = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         val step = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+        val iso = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val capabilities = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+        val faces = c.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES) ?: intArrayOf()
         return CameraInfo(
             id = id,
             front = c.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT,
             sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
             active = Box.of(c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)!!),
-            photoSize = CameraMath.largestWithAspect(jpegSizes)!!,
+            photoSize = CameraMath.largestWithAspect(yuvSizes.map { PixelSize(it.width and 1.inv(), it.height and 1.inv()) })!!,
             previewSizes = previewSizes,
             maxZoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f,
             hasFlash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true,
             hasAutofocus = CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes,
             exposureRange = if (range != null) range.lower..range.upper else 0..0,
             evPerStep = step?.toFloat() ?: 0.5f,
+            isoRange = if (iso != null) iso.lower..iso.upper else 100..800,
+            manualSensor = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in capabilities,
+            faceDetect = CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE in faces,
+            focalLength = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull(),
+            aperture = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull(),
         )
     }
 
@@ -131,8 +194,16 @@ class Shooter(private val manager: CameraManager, private val listener: Listener
         if (!camera.hasFlash) flash = Flash.OFF
         preview.setDefaultBufferSize(previewSize.width, previewSize.height)
         previewSurface = Surface(preview)
-        jpegReader = ImageReader.newInstance(camera.photoSize.width, camera.photoSize.height, ImageFormat.JPEG, 2).apply {
-            setOnImageAvailableListener({ reader -> deliverJpeg(reader) }, handler)
+        if (!warmed) {
+            warmed = true
+            develop.execute {
+                val t = SystemClock.elapsedRealtime()
+                runCatching { Stack.warmUp() }.onFailure { Log.w(TAG, "warm-up: $it") }
+                Log.d(TAG, "warmed up in ${SystemClock.elapsedRealtime() - t} ms")
+            }
+        }
+        frameReader = ImageReader.newInstance(camera.photoSize.width, camera.photoSize.height, ImageFormat.YUV_420_888, 3).apply {
+            setOnImageAvailableListener({ reader -> takeFrame(reader) }, handler)
         }
         try {
             manager.openCamera(camera.id, executor, object : CameraDevice.StateCallback() {
@@ -174,10 +245,10 @@ class Shooter(private val manager: CameraManager, private val listener: Listener
 
     private fun startSession(camera: CameraDevice) {
         val preview = previewSurface ?: return
-        val jpeg = jpegReader?.surface ?: return
+        val frames = frameReader?.surface ?: return
         val config = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
-            listOf(OutputConfiguration(preview), OutputConfiguration(jpeg)),
+            listOf(OutputConfiguration(preview), OutputConfiguration(frames)),
             executor,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(configured: CameraCaptureSession) {
@@ -211,17 +282,25 @@ class Shooter(private val manager: CameraManager, private val listener: Listener
             closeNow()
             thread.quitSafely()
         }
+        develop.shutdown()
+        pool.shutdown()
     }
 
     private fun closeNow() {
         generation++
-        waitingForPrecapture = false
+        waiting = null
+        burst = null
+        aeExposureNs = null
+        aeIso = null
+        afState = null
+        focusDistance = null
+        faceRegion = null
         runCatching { session?.close() }
         session = null
         runCatching { device?.close() }
         device = null
-        jpegReader?.close()
-        jpegReader = null
+        frameReader?.close()
+        frameReader = null
         previewSurface?.release()
         previewSurface = null
     }
@@ -230,6 +309,7 @@ class Shooter(private val manager: CameraManager, private val listener: Listener
 
     fun setZoom(value: Float) = handler.post {
         zoom = value
+        faceRegion = null
         repeatPreview()
     }
 
@@ -266,7 +346,7 @@ class Shooter(private val manager: CameraManager, private val listener: Listener
         }
     }
 
-    // ── Preview and photos ──────────────────────────────────────────────────────────────────
+    // ── Preview ─────────────────────────────────────────────────────────────────────────────
 
     private fun baseRequest(template: Int): CaptureRequest.Builder? {
         val camera = info ?: return null
@@ -278,6 +358,13 @@ class Shooter(private val manager: CameraManager, private val listener: Listener
                 set(CaptureRequest.CONTROL_AE_MODE, aeMode())
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposure)
                 set(CaptureRequest.SCALER_CROP_REGION, CameraMath.cropFor(camera.active, zoom).toRect())
+                if (camera.faceDetect) set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE)
+                faceRegion?.let { face ->
+                    // A face in the picture: expose and focus for it.
+                    val metering = arrayOf(MeteringRectangle(face, MeteringRectangle.METERING_WEIGHT_MAX - 1))
+                    set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+                    if (camera.hasAutofocus) set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "request: $e")
@@ -293,17 +380,55 @@ class Shooter(private val manager: CameraManager, private val listener: Listener
 
     private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-            if (!waitingForPrecapture) return
-            val ae = result.get(CaptureResult.CONTROL_AE_STATE)
-            val done = ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
-                ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || ae == CaptureResult.CONTROL_AE_STATE_LOCKED
-            val tooLong = SystemClock.elapsedRealtime() - precaptureStartedAt > 1500
-            // The first results after the trigger may still show the state before it.
-            val settled = SystemClock.elapsedRealtime() - precaptureStartedAt > 150
-            if ((done && settled) || tooLong) {
-                waitingForPrecapture = false
-                captureStill()
+            remember(result)
+            followFaces(result)
+            val w = waiting ?: return
+            val waited = SystemClock.elapsedRealtime() - w.since
+            val ready = if (w.flash) {
+                val ae = result.get(CaptureResult.CONTROL_AE_STATE)
+                // The first results after the trigger may still show the state before it.
+                waited > 150 && (ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                    ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || ae == CaptureResult.CONTROL_AE_STATE_LOCKED)
+            } else {
+                afState != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
             }
+            if (ready || waited > (if (w.flash) 1500 else 800)) {
+                waiting = null
+                w.start()
+            }
+        }
+    }
+
+    private fun remember(result: TotalCaptureResult) {
+        result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { aeExposureNs = it }
+        result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { aeIso = it }
+        afState = result.get(CaptureResult.CONTROL_AF_STATE)
+        result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { focusDistance = it }
+        when (result.get(CaptureResult.STATISTICS_SCENE_FLICKER)) {
+            CameraMetadata.STATISTICS_SCENE_FLICKER_60HZ -> flickerPeriodNs = 8_333_333L
+            CameraMetadata.STATISTICS_SCENE_FLICKER_50HZ -> flickerPeriodNs = 10_000_000L
+        }
+    }
+
+    /** Meters on the biggest face while there is one; a second without faces lets it go. */
+    private fun followFaces(result: TotalCaptureResult) {
+        if (info?.faceDetect != true) return
+        val now = SystemClock.elapsedRealtime()
+        val face = result.get(CaptureResult.STATISTICS_FACES)
+            ?.filter { it.score >= 50 }
+            ?.maxByOrNull { it.bounds.width() * it.bounds.height() }
+            ?.bounds
+        val current = faceRegion
+        if (face != null) {
+            faceSeenAt = now
+            // Only a face that moved noticeably is worth a new request.
+            if (current == null || CameraMath.moved(Box.of(current), Box.of(face), 0.25f)) {
+                faceRegion = Rect(face)
+                repeatPreview()
+            }
+        } else if (current != null && now - faceSeenAt > 1000) {
+            faceRegion = null
+            repeatPreview()
         }
     }
 
@@ -319,68 +444,176 @@ class Shooter(private val manager: CameraManager, private val listener: Listener
         }
     }
 
-    /** Takes a photo, written with [orientation] and [quality]; it arrives in [Listener.onPhoto]. */
-    fun takePhoto(orientation: Int, quality: Int) = handler.post {
+    // ── Photos ──────────────────────────────────────────────────────────────────────────────
+
+    /** Takes a photo, written with [orientation] and [quality], with no frame longer than
+     *  [limitNs]; it arrives in [Listener.onPhoto]. */
+    fun takePhoto(orientation: Int, quality: Int, limitNs: Long) = handler.post {
         val s = session ?: return@post
-        jpegOrientation = orientation
-        jpegQuality = quality
-        if (flash == Flash.OFF) {
-            captureStill()
+        val camera = info ?: return@post
+        if (burst != null || waiting != null) return@post
+        if (flash != Flash.OFF) {
+            // With the flash: let the camera meter with a pre-flash first, then one frame.
+            val trigger = baseRequest(CameraDevice.TEMPLATE_PREVIEW) ?: return@post
+            previewSurface?.let(trigger::addTarget)
+            trigger.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            waiting = Waiting(SystemClock.elapsedRealtime(), flash = true) {
+                shootBurst(ShotPlan(frames = 1, merge = false, exposureNs = null, iso = null), orientation, quality, flashing = true)
+            }
+            try {
+                s.capture(trigger.build(), previewCallback, handler)
+            } catch (e: Exception) {
+                Log.w(TAG, "precapture: $e")
+                waiting?.start?.invoke()
+                waiting = null
+            }
             return@post
         }
-        // With the flash: let the camera meter with a pre-flash first, then shoot.
-        val trigger = baseRequest(CameraDevice.TEMPLATE_PREVIEW) ?: return@post
-        previewSurface?.let(trigger::addTarget)
-        trigger.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
-        try {
-            precaptureStartedAt = SystemClock.elapsedRealtime()
-            waitingForPrecapture = true
-            s.capture(trigger.build(), previewCallback, handler)
-        } catch (e: Exception) {
-            waitingForPrecapture = false
-            Log.w(TAG, "precapture: $e")
-            captureStill()
+        val plan = if (camera.manualSensor) ShotPlan.of(aeExposureNs, aeIso, limitNs, camera.isoRange, flickerPeriodNs)
+        else ShotPlan(frames = 3, merge = false, exposureNs = null, iso = null)
+        Log.i(TAG, "shot: ae ${aeExposureNs?.let { it / 1000 }} µs iso $aeIso, limit ${limitNs / 1000} µs → $plan")
+        val start = { shootBurst(plan, orientation, quality, flashing = false) }
+        if (afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN) {
+            // Still focusing: the burst waits for it (the preview's results end the wait).
+            waiting = Waiting(SystemClock.elapsedRealtime(), flash = false, start)
+        } else {
+            start()
         }
     }
 
-    private fun captureStill() {
+    private fun shootBurst(plan: ShotPlan, orientation: Int, quality: Int, flashing: Boolean) {
         val s = session ?: return
-        val jpeg = jpegReader?.surface ?: return
-        val request = baseRequest(CameraDevice.TEMPLATE_STILL_CAPTURE) ?: return
-        request.addTarget(jpeg)
-        request.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
-        request.set(CaptureRequest.JPEG_QUALITY, jpegQuality.toByte())
-        if (flash == Flash.OFF) request.set(CaptureRequest.CONTROL_ENABLE_ZSL, true)
+        val camera = info ?: return
+        val frames = frameReader?.surface ?: return
+        val requests = (0 until plan.frames).mapNotNull {
+            baseRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)?.apply {
+                addTarget(frames)
+                set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
+                set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+                if (plan.frames > 1) {
+                    // The frames of a burst must match: colour and focus held where they are.
+                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                    val distance = focusDistance
+                    if (camera.hasAutofocus && camera.manualSensor && distance != null) {
+                        set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                        set(CaptureRequest.LENS_FOCUS_DISTANCE, distance)
+                    }
+                }
+                if (plan.manual) {
+                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, plan.exposureNs!!)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, plan.iso!!)
+                    set(CaptureRequest.SENSOR_FRAME_DURATION, plan.exposureNs)
+                } else if (!flashing) {
+                    set(CaptureRequest.CONTROL_AE_LOCK, true)
+                }
+            }?.build()
+        }
+        if (requests.isEmpty()) return
+        val b = Burst(generation, plan, orientation, quality, flashing, SystemClock.elapsedRealtime())
+        burst = b
         try {
-            s.capture(
-                request.build(),
+            s.captureBurst(
+                requests,
                 object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureStarted(s: CameraCaptureSession, r: CaptureRequest, timestamp: Long, frameNumber: Long) {
-                        listener.onShutter()
+                        if (!b.shutterPlayed) {
+                            b.shutterPlayed = true
+                            listener.onShutter()
+                        }
                     }
 
                     override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
+                        if (b.exposureNs == null) {
+                            b.exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                            b.iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                        }
                         // A flash photo leaves the exposure locked on the flash: let it go.
-                        if (flash != Flash.OFF) repeatPreview()
+                        if (flashing) repeatPreview()
+                    }
+
+                    override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
+                        Log.w(TAG, "frame failed: ${failure.reason}")
                     }
                 },
                 handler,
             )
         } catch (e: Exception) {
-            Log.w(TAG, "capture: $e")
-            listener.onError("The camera didn't take the photo")
+            Log.w(TAG, "burst: $e")
+            burst = null
+            listener.onPhotoFailed("The camera didn't take the photo")
+            return
+        }
+        // Frames that never come: develop what did arrive.
+        val patience = 3000L + plan.frames * ((plan.exposureNs ?: 50_000_000L) / 1_000_000L) * 2
+        handler.postDelayed({ if (burst === b) finishBurst(b) }, patience)
+    }
+
+    private fun takeFrame(reader: ImageReader) {
+        val image = runCatching { reader.acquireNextImage() }.getOrNull() ?: return
+        try {
+            val b = burst ?: return
+            if (b.generation != generation) return
+            b.frames += Develop.frameOf(image)
+            if (b.frames.size >= b.plan.frames) finishBurst(b)
+        } catch (e: Exception) {
+            Log.w(TAG, "frame: $e")
+        } finally {
+            image.close()
         }
     }
 
-    private fun deliverJpeg(reader: ImageReader) {
-        val image = runCatching { reader.acquireNextImage() }.getOrNull() ?: return
-        try {
-            val buffer = image.planes[0].buffer
-            val bytes = ByteArray(buffer.remaining())
-            buffer.get(bytes)
-            listener.onPhoto(bytes, image.width, image.height)
-        } finally {
-            image.close()
+    private fun finishBurst(b: Burst) {
+        if (burst !== b) return
+        burst = null
+        val frames = b.frames.toList()
+        if (frames.isEmpty()) {
+            listener.onPhotoFailed("The camera didn't take the photo")
+            return
+        }
+        val captureMs = SystemClock.elapsedRealtime() - b.startedAt
+        listener.onCaptured(frames.size, b.plan.merge && frames.size > 1)
+        val camera = info
+        develop.execute {
+            try {
+                val t0 = SystemClock.elapsedRealtime()
+                val sharpness = frames.map(Stack::sharpness)
+                val chosen = Stack.choose(sharpness)
+                val ref = frames[chosen[0]]
+                val stacked = if (b.plan.merge && chosen.size > 1) {
+                    val ref4 = Stack.shrink(ref, 4)
+                    val others = chosen.drop(1).map { frames[it] }
+                    val fields = pool.invokeAll(others.map { o -> java.util.concurrent.Callable { Stack.align(ref, ref4, o) } }).map { it.get() }
+                    val t1 = SystemClock.elapsedRealtime()
+                    val merged = Stack.merge(ref, others, fields, pool)
+                    Log.i(TAG, "aligned in ${t1 - t0} ms, merged in ${SystemClock.elapsedRealtime() - t1} ms")
+                    merged
+                } else {
+                    ref
+                }
+                val t2 = SystemClock.elapsedRealtime()
+                val facts = ShotFacts(
+                    exposureNs = b.exposureNs ?: b.plan.exposureNs,
+                    iso = b.iso ?: b.plan.iso,
+                    frames = frames.size,
+                    stacked = if (stacked === ref) 1 else chosen.size,
+                    flash = b.flash,
+                    focalLength = camera?.focalLength,
+                    aperture = camera?.aperture,
+                )
+                val jpeg = Develop.withExif(Develop.jpeg(stacked, b.quality), scratch, b.orientation, stacked.width, stacked.height, facts)
+                Log.i(
+                    TAG,
+                    "photo: ${frames.size} frames in $captureMs ms, sharpness ${sharpness.map { it.toInt() }}, " +
+                        "luma ${"%.0f".format(Stack.meanLuma(ref))}, stacked ${facts.stacked}, jpeg ${SystemClock.elapsedRealtime() - t2} ms, " +
+                        "total ${SystemClock.elapsedRealtime() - t0} ms",
+                )
+                listener.onPhoto(jpeg, stacked.width, stacked.height)
+            } catch (e: Throwable) {
+                Log.e(TAG, "develop", e)
+                listener.onPhotoFailed("The photo couldn't be made")
+            }
         }
     }
 }

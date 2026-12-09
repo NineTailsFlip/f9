@@ -78,6 +78,14 @@ object CameraMath {
         return Box(left, top, left + side, top + side)
     }
 
+    /** Whether [b] is more than [fraction] of [a]'s size away from [a], or a size that much
+     *  different. */
+    fun moved(a: Box, b: Box, fraction: Float): Boolean {
+        val size = maxOf(a.width, a.height, 1).toFloat()
+        return abs(a.centerX - b.centerX) > size * fraction || abs(a.centerY - b.centerY) > size * fraction ||
+            abs(a.width - b.width) > size * fraction || abs(a.height - b.height) > size * fraction
+    }
+
     /** How far the phone is turned from its natural (portrait) position, as 0, 90, 180 or 270,
      *  from an OrientationEventListener's degrees. Keeps [previous] within 15° of the halfway
      *  point, so a photo held at 45° doesn't flip with every tremor. */
